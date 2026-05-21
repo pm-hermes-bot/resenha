@@ -8,6 +8,7 @@ module Resenha
                     update
                     destroy
                     join
+                    livekit_token
                     leave
                     participants
                     signal
@@ -82,7 +83,11 @@ module Resenha
 
       membership = @room.room_memberships.find_by(user_id: current_user.id)
       role = membership&.role_name || "participant"
-      metadata = { role: role, last_heartbeat_at: Time.now.to_f }
+      metadata = {
+        role: role,
+        joined_at: Time.now.to_f,
+        last_heartbeat_at: Time.now.to_f,
+      }
 
       if SiteSetting.resenha_analytics_enabled
         session = Resenha::Session.create!(user: current_user, room: @room, joined_at: Time.current)
@@ -109,6 +114,22 @@ module Resenha
                    include_visit_count: true,
                  ).as_json,
              }
+    end
+
+    def livekit_token
+      guardian.ensure_can_join_resenha_room!(@room)
+      metadata = Resenha::ParticipantTracker.get_metadata(@room.id, current_user.id)
+      joined = Resenha::ParticipantTracker.active?(@room.id, current_user.id) &&
+        metadata[:joined_at].present?
+      if !joined
+        render_json_error(I18n.t("resenha.errors.livekit_not_joined"), status: 403)
+        return
+      end
+
+      render json:
+               Resenha::LivekitToken.generate(room: @room, user: current_user, guardian: guardian)
+    rescue Resenha::LivekitToken::ConfigurationError
+      render_json_error(I18n.t("resenha.errors.livekit_not_configured"), status: 422)
     end
 
     def leave

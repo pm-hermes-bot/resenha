@@ -1,6 +1,12 @@
 en:
   js:
     resenha:
+      errors:
+        livekit_not_configured: "LiveKit is not configured for voice rooms. Contact an administrator."
+        livekit_connection_failed: "Could not connect to the LiveKit voice room."
+        microphone_denied: "Microphone access denied. Allow microphone access and try again."
+        microphone_not_found: "No microphone was found for voice rooms."
+        microphone_failed: "Could not start your microphone."
       sidebar:
         title: "Voice rooms"
         create: "Create room"

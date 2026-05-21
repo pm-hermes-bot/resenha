@@ -37,6 +37,10 @@ module Resenha
         user_ids(room_id, migrated: true)
       end
 
+      def active?(room_id, user_id)
+        user_ids(room_id).include?(user_id.to_i)
+      end
+
       def last_heartbeat_at(room_id, user_id)
         metadata = get_metadata(room_id, user_id)
         ts = metadata[:last_heartbeat_at]

@@ -5,6 +5,7 @@
   },
   "devDependencies": {
     "@discourse/lint-configs": "2.11.1",
+    "@types/dom-mediacapture-record": "^1",
     "ember-template-lint": "7.0.1",
     "eslint": "9.22.0",
     "prettier": "3.5.3",
@@ -19,5 +20,8 @@
     "yarn": "please-use-pnpm",
     "pnpm": "9.x"
   },
-  "packageManager": "pnpm@9.15.5"
+  "packageManager": "pnpm@9.15.5",
+  "dependencies": {
+    "livekit-client": "^2.19.0"
+  }
 }

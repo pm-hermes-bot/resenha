@@ -92,6 +92,87 @@ RSpec.describe Resenha::RoomsController do
     end
   end
 
+  describe "#livekit_token" do
+    before do
+      SiteSetting.resenha_media_backend = "livekit"
+      SiteSetting.resenha_livekit_url = "wss://livekit.example.com"
+      SiteSetting.resenha_livekit_api_key = "test-key"
+      SiteSetting.resenha_livekit_api_secret = "test-secret"
+    end
+
+    it "returns LiveKit connection details for joined authorized users" do
+      sign_in(user)
+      post "/resenha/rooms/#{room.id}/join.json"
+
+      post "/resenha/rooms/#{room.id}/livekit_token.json"
+
+      expect(response.status).to eq(200)
+      json = response.parsed_body
+      expect(json["url"]).to eq("wss://livekit.example.com")
+      expect(json["token"]).to be_present
+      expect(json["room_name"]).to eq("resenha-#{room.id}")
+      expect(json["identity"]).to eq(user.id.to_s)
+    end
+
+    it "returns 422 when LiveKit is not configured" do
+      SiteSetting.resenha_livekit_api_secret = ""
+      sign_in(user)
+      post "/resenha/rooms/#{room.id}/join.json"
+
+      post "/resenha/rooms/#{room.id}/livekit_token.json"
+
+      expect(response.status).to eq(422)
+      expect(response.parsed_body["errors"]).to include(
+        I18n.t("resenha.errors.livekit_not_configured"),
+      )
+    end
+
+    it "requires authentication" do
+      post "/resenha/rooms/#{room.id}/livekit_token.json"
+
+      expect(response.status).to eq(403)
+    end
+
+    it "requires room access" do
+      private_room = Fabricate(:resenha_room, creator: staff, public: false)
+      sign_in(user)
+
+      post "/resenha/rooms/#{private_room.id}/livekit_token.json"
+
+      expect(response.status).to eq(403)
+    end
+
+    it "requires the user to join the room before issuing a token" do
+      sign_in(user)
+
+      post "/resenha/rooms/#{room.id}/livekit_token.json"
+
+      expect(response.status).to eq(403)
+      expect(response.parsed_body["errors"]).to include(I18n.t("resenha.errors.livekit_not_joined"))
+    end
+
+    it "does not allow heartbeat to mint LiveKit eligibility before join" do
+      sign_in(user)
+      post "/resenha/rooms/#{room.id}/heartbeat.json"
+
+      post "/resenha/rooms/#{room.id}/livekit_token.json"
+
+      expect(response.status).to eq(403)
+      expect(response.parsed_body["errors"]).to include(I18n.t("resenha.errors.livekit_not_joined"))
+    end
+
+    it "denies token renewal after the user leaves" do
+      sign_in(user)
+      post "/resenha/rooms/#{room.id}/join.json"
+      delete "/resenha/rooms/#{room.id}/leave.json"
+
+      post "/resenha/rooms/#{room.id}/livekit_token.json"
+
+      expect(response.status).to eq(403)
+      expect(response.parsed_body["errors"]).to include(I18n.t("resenha.errors.livekit_not_joined"))
+    end
+  end
+
   describe "#leave" do
     before do
       SiteSetting.enable_user_status = true

@@ -31,6 +31,23 @@ plugins:
     default: ""
     client: true
     secret: true
+  resenha_media_backend:
+    default: "p2p"
+    type: enum
+    choices:
+      - p2p
+      - livekit
+    client: true
+  resenha_livekit_url:
+    default: ""
+    client: true
+  resenha_livekit_api_key:
+    default: ""
+  resenha_livekit_api_secret:
+    default: ""
+    secret: true
+  resenha_livekit_room_prefix:
+    default: "resenha"
   resenha_noise_suppression:
     default: false
     client: true

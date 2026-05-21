@@ -7,6 +7,11 @@ en:
     resenha_participant_ttl_seconds: "Seconds to keep active speaker presence in Redis before automatic cleanup. Client heartbeat refreshes every 10 seconds."
     resenha_auto_status_enabled: "Automatically set user status when they join a voice room (e.g. '🎙️ In Watercooler'). Requires the 'enable user status' site setting."
     resenha_badges_enabled: "Enable voice chat badges. Grants badges for voice room milestones like time spent, rooms visited, and connections made."
+    resenha_media_backend: "Media backend used for voice rooms. Use P2P for direct WebRTC signaling or LiveKit for SFU-backed media."
+    resenha_livekit_url: "LiveKit server URL used by clients when the LiveKit media backend is enabled."
+    resenha_livekit_api_key: "LiveKit API key used to issue room tokens."
+    resenha_livekit_api_secret: "LiveKit API secret used to sign room tokens."
+    resenha_livekit_room_prefix: "Prefix for generated LiveKit room names."
     resenha_noise_suppression: "Enable DTLN-based noise suppression for voice rooms. When enabled, users can toggle noise suppression to filter background noise from their microphone audio."
     resenha_idle_threshold_minutes: "Minutes of inactivity before a voice room participant is marked as idle. Set to 0 to disable."
     resenha_afk_auto_mute_threshold_minutes: "Minutes of inactivity before a voice room participant is automatically muted. Set to 0 to disable."
@@ -22,6 +27,8 @@ en:
       cannot_kick_self: "You cannot kick yourself from the room."
       cannot_kick_creator: "You cannot kick the room creator."
       listeners_cannot_unmute: "Listeners cannot unmute in a Stage room."
+      livekit_not_configured: "LiveKit is not configured for Resenha voice rooms."
+      livekit_not_joined: "Join the voice room before requesting a LiveKit token."
   badges:
     mic_check:
       name: "Mic Check"

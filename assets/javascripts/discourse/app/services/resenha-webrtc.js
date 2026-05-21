@@ -5,6 +5,7 @@ import { ajax } from "discourse/lib/ajax";
 import { i18n } from "discourse-i18n";
 import AudioMonitor from "../../lib/resenha/audio-monitor";
 import IdleTracker from "../../lib/resenha/idle-tracker";
+import LiveKitTransport from "../../lib/resenha/livekit-transport";
 import NoiseSuppressionManager from "../../lib/resenha/noise-suppression";
 import PeerManager from "../../lib/resenha/peer-manager";
 import PttManager from "../../lib/resenha/ptt-manager";
@@ -56,6 +57,8 @@ export default class ResenhaWebrtcService extends Service {
   #streamToParticipant = new WeakMap();
   #pendingPlaybackElements = new WeakSet();
   #rawLocalStream = null;
+  #liveKitTransports = new Map();
+  #liveKitRoomStates = new Map();
 
   #signaling;
   #peerManager;
@@ -140,6 +143,9 @@ export default class ResenhaWebrtcService extends Service {
     this.#peerManager.destroyAll();
     this.#signaling.destroy();
     this.#noiseSuppression.teardown();
+    this.#liveKitTransports.forEach((transport) => transport.leave());
+    this.#liveKitTransports.clear();
+    this.#liveKitRoomStates.clear();
 
     this.#stopLocalStream();
 
@@ -154,6 +160,10 @@ export default class ResenhaWebrtcService extends Service {
     this.#connectingParticipantSnapshots.clear();
     this.#connectingSignalQueue.clear();
     this.#roomMessageQueue.clearAll();
+  }
+
+  get isLiveKitBackend() {
+    return this.siteSettings.resenha_media_backend === "livekit";
   }
 
   get iceServers() {
@@ -209,6 +219,10 @@ export default class ResenhaWebrtcService extends Service {
 
   connectionStateFor(roomId) {
     this.connectionRevision;
+    const liveKitState = this.#liveKitRoomStates.get(roomId);
+    if (liveKitState === "reconnecting") {
+      return "reconnecting";
+    }
     if (this.#connectingRoomIds.has(roomId)) {
       return "connecting";
     }
@@ -311,7 +325,9 @@ export default class ResenhaWebrtcService extends Service {
     if (!isStageListener && !this.localStream) {
       const acquired = await this.#acquireMicrophone();
       if (!acquired) {
-        ajax(`/resenha/rooms/${room.id}/leave`, { type: "DELETE" });
+        await ajax(`/resenha/rooms/${room.id}/leave`, { type: "DELETE" }).catch(
+          () => {}
+        );
         this.#handleJoinFailure(room.id);
         return;
       }
@@ -353,6 +369,31 @@ export default class ResenhaWebrtcService extends Service {
       );
     }
 
+    if (this.isLiveKitBackend) {
+      try {
+        await this.#connectLiveKit(room.id, joinedRoom || room, {
+          canPublish: !isStageListener,
+        });
+      } catch (error) {
+        // eslint-disable-next-line no-console
+        console.warn("[resenha] failed to connect LiveKit room", error);
+        this.toasts.error({
+          duration: 8000,
+          data: {
+            message:
+              error?.jqXHR?.responseJSON?.errors?.[0] ||
+              error?.message ||
+              i18n("resenha.errors.livekit_connection_failed"),
+          },
+        });
+        await ajax(`/resenha/rooms/${room.id}/leave`, { type: "DELETE" }).catch(
+          () => {}
+        );
+        this.#handleJoinFailure(room.id);
+        return;
+      }
+    }
+
     this.#startHeartbeat(room.id);
     this.#idleTracker.start();
 
@@ -370,8 +411,10 @@ export default class ResenhaWebrtcService extends Service {
     const queuedSignals = this.#connectingSignalQueue.get(room.id) || [];
     this.#connectingSignalQueue.delete(room.id);
 
-    for (const payload of queuedSignals) {
-      await this.#handleSignal(room.id, payload);
+    if (!this.isLiveKitBackend) {
+      for (const payload of queuedSignals) {
+        await this.#handleSignal(room.id, payload);
+      }
     }
 
     this.#connectingRoomIds.delete(room.id);
@@ -735,6 +778,29 @@ export default class ResenhaWebrtcService extends Service {
     this.#roomHandlerCallbacks.set(roomId, callback);
   }
 
+  async #connectLiveKit(roomId, room, { canPublish }) {
+    const transport = new LiveKitTransport({
+      onRemoteStream: (id, userId, stream) =>
+        this.#registerRemoteStream(id, userId, stream),
+      onRemoteStreamRemoved: (id, userId) =>
+        this.#removeRemoteStream(id, userId),
+      onStateChange: (id, state) => {
+        if (state === "reconnecting") {
+          this.#liveKitRoomStates.set(id, state);
+        } else {
+          this.#liveKitRoomStates.delete(id);
+        }
+        this.#bumpConnectionRevision();
+      },
+    });
+
+    this.#liveKitTransports.set(roomId, transport);
+    await transport.join(room, {
+      localStream: this.localStream,
+      canPublish,
+    });
+  }
+
   #teardownRoom(roomId) {
     this.#connectingParticipantSnapshots.delete(roomId);
     this.#connectingSignalQueue.delete(roomId);
@@ -746,6 +812,12 @@ export default class ResenhaWebrtcService extends Service {
     }
 
     this.#peerManager.destroyRoom(roomId);
+    const liveKitTransport = this.#liveKitTransports.get(roomId);
+    if (liveKitTransport) {
+      liveKitTransport.leave();
+      this.#liveKitTransports.delete(roomId);
+    }
+    this.#liveKitRoomStates.delete(roomId);
     this.#removeAllRemoteStreams(roomId);
     this.#audioMonitor.teardownRoom(roomId);
     this.#signaling.clearForRoom(roomId);
@@ -797,6 +869,9 @@ export default class ResenhaWebrtcService extends Service {
     }
 
     if (payload.type === "signal") {
+      if (this.isLiveKitBackend) {
+        return;
+      }
       await this.#handleSignal(roomId, payload);
     } else if (payload.type === "participants") {
       await this.#handleParticipants(roomId, payload);
@@ -946,6 +1021,10 @@ export default class ResenhaWebrtcService extends Service {
       return;
     }
 
+    if (this.isLiveKitBackend) {
+      return;
+    }
+
     const room = this.resenhaRooms?.roomById(roomId);
     const isStage = room?.room_type === "stage";
     const iCanSpeak = room ? this.#canSpeakInRoom(room) : true;
@@ -1049,6 +1128,16 @@ export default class ResenhaWebrtcService extends Service {
     } catch (error) {
       // eslint-disable-next-line no-console
       console.warn("[resenha] failed to obtain local stream", error);
+      let messageKey = "resenha.errors.microphone_failed";
+      if (error?.name === "NotAllowedError") {
+        messageKey = "resenha.errors.microphone_denied";
+      } else if (error?.name === "NotFoundError") {
+        messageKey = "resenha.errors.microphone_not_found";
+      }
+      this.toasts.error({
+        duration: 8000,
+        data: { message: i18n(messageKey) },
+      });
       return false;
     }
   }
@@ -1076,6 +1165,54 @@ export default class ResenhaWebrtcService extends Service {
     // so the subsequent "participants" broadcast doesn't create peers
     // before the mic is ready.
     this.#roleChangeInProgress.add(roomId);
+
+    if (this.isLiveKitBackend) {
+      if (canSpeak && !this.localStream) {
+        const acquired = await this.#acquireMicrophone();
+        if (!acquired) {
+          this.#roleChangeInProgress.delete(roomId);
+          this.toasts.error({
+            duration: 5000,
+            data: { message: i18n("resenha.stage.mic_denied") },
+          });
+          return;
+        }
+      }
+
+      const room = this.resenhaRooms?.roomById(roomId) || { id: roomId };
+      const existingTransport = this.#liveKitTransports.get(roomId);
+      if (existingTransport) {
+        await existingTransport.leave();
+        this.#liveKitTransports.delete(roomId);
+      }
+      this.#liveKitRoomStates.delete(roomId);
+      await this.#connectLiveKit(roomId, room, { canPublish: canSpeak });
+
+      if (canSpeak && this.localStream) {
+        this.audioEnabled = true;
+        this.#applyLocalTrackState(this.localStream);
+        this.#audioMonitor.ensure(
+          roomId,
+          this.currentUser?.id,
+          this.localStream,
+          true
+        );
+        this.toasts.success({
+          duration: 5000,
+          data: { message: i18n("resenha.stage.promoted_to_speaker") },
+        });
+      } else {
+        this.#stopLocalStream();
+        this.audioEnabled = false;
+        this.toasts.default({
+          duration: 5000,
+          data: { message: i18n("resenha.stage.demoted_to_listener") },
+        });
+      }
+
+      this.#roleChangeInProgress.delete(roomId);
+      return;
+    }
 
     // Destroy all existing peers immediately.
     this.#peerManager.destroyRoom(roomId);
@@ -1422,6 +1559,17 @@ export default class ResenhaWebrtcService extends Service {
           this.localStream,
           true
         );
+        if (this.isLiveKitBackend) {
+          const room = this.resenhaRooms?.roomById(roomId);
+          const canPublish = room ? this.#canSpeakInRoom(room) : true;
+          this.#liveKitTransports
+            .get(roomId)
+            ?.setCanPublish(canPublish, this.localStream)
+            .catch((error) => {
+              // eslint-disable-next-line no-console
+              console.warn("[resenha] failed to update LiveKit track", error);
+            });
+        }
       } else {
         this.#audioMonitor.teardown(roomId, this.currentUser.id);
       }

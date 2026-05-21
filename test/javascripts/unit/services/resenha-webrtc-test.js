@@ -134,7 +134,10 @@ class FakeRTCPeerConnection {
 
     if (description?.type === "offer") {
       this.signalingState = "have-local-offer";
-    } else if (description?.type === "rollback") {
+    } else if (
+      description?.type === "answer" ||
+      description?.type === "rollback"
+    ) {
       this.signalingState = "stable";
     }
   }
@@ -158,6 +161,27 @@ class FakeRTCPeerConnection {
 
 function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitUntil(callback, timeout = 500) {
+  const startedAt = Date.now();
+
+  while (!callback()) {
+    if (Date.now() - startedAt > timeout) {
+      throw new Error("Timed out waiting for condition");
+    }
+    await wait(10);
+  }
+}
+
+function signalPayloadFrom(request) {
+  const params = new URLSearchParams(request.requestBody);
+
+  return {
+    recipientId: Number(params.get("payload[recipient_id]")),
+    type: params.get("payload[type]"),
+    sdp: params.get("payload[sdp]"),
+  };
 }
 
 function deferred() {
@@ -310,6 +334,7 @@ module("Resenha | Unit | Service | resenha-webrtc", function (hooks) {
     this.siteSettings.resenha_auto_status_enabled = true;
     this.siteSettings.resenha_stun_servers = "";
     this.siteSettings.resenha_turn_servers = "";
+    this.siteSettings.resenha_media_backend = "p2p";
 
     this.owner.unregister("service:resenha-rooms");
     this.owner.register("service:resenha-rooms", ResenhaRoomsStub);
@@ -336,11 +361,66 @@ module("Resenha | Unit | Service | resenha-webrtc", function (hooks) {
     );
     pretender.post("/resenha/rooms/1/signal", () => response({}));
     pretender.post("/resenha/rooms/1/toggle_mute", () => response({}));
+    pretender.post("/resenha/rooms/1/livekit_token", () =>
+      response({
+        url: "wss://livekit.example.com",
+        token: "livekit-token",
+        room_name: "resenha-1",
+        identity: String(this.currentUser.id),
+      })
+    );
     pretender.delete("/resenha/rooms/1/leave", () => response({}));
 
     this.originalRTCPeerConnection = globalThis.RTCPeerConnection;
     this.originalRTCIceCandidate = globalThis.RTCIceCandidate;
     this.originalRTCSessionDescription = globalThis.RTCSessionDescription;
+    this.originalLiveKitClient = window.LivekitClient;
+    this.liveKitEvents = {
+      TrackSubscribed: "trackSubscribed",
+      TrackUnsubscribed: "trackUnsubscribed",
+      Reconnecting: "reconnecting",
+      Reconnected: "reconnected",
+      Disconnected: "disconnected",
+    };
+    this.liveKitRooms = [];
+
+    const testContext = this;
+    window.LivekitClient = {
+      Track: {
+        Kind: { Audio: "audio" },
+        Source: { Microphone: "microphone" },
+      },
+      RoomEvent: this.liveKitEvents,
+      Room: class {
+        constructor() {
+          this.handlers = new Map();
+          this.connectCalls = [];
+          this.disconnected = false;
+          this.localParticipant = {
+            publishTrack: async () => {},
+            unpublishTrack: () => {},
+          };
+          testContext.liveKitRooms.push(this);
+        }
+
+        on(eventName, callback) {
+          this.handlers.set(eventName, callback);
+          return this;
+        }
+
+        async connect(url, token) {
+          this.connectCalls.push({ url, token });
+        }
+
+        disconnect() {
+          this.disconnected = true;
+        }
+
+        emit(eventName, ...args) {
+          this.handlers.get(eventName)?.(...args);
+        }
+      },
+    };
 
     FakeRTCPeerConnection.created = 0;
     FakeRTCPeerConnection.instances = [];
@@ -365,6 +445,7 @@ module("Resenha | Unit | Service | resenha-webrtc", function (hooks) {
     globalThis.RTCPeerConnection = this.originalRTCPeerConnection;
     globalThis.RTCIceCandidate = this.originalRTCIceCandidate;
     globalThis.RTCSessionDescription = this.originalRTCSessionDescription;
+    window.LivekitClient = this.originalLiveKitClient;
   });
 
   test("ignores stale signals after a participant has left the room", async function (assert) {
@@ -595,6 +676,111 @@ module("Resenha | Unit | Service | resenha-webrtc", function (hooks) {
     );
   });
 
+  test("join sends an immediate offer to lower-id peers instead of waiting for retry fallback", async function (assert) {
+    assert.timeout(2000);
+
+    const rawTrack = createFakeTrack("raw-track");
+    const rawStream = createFakeStream("raw-stream", rawTrack);
+    const audioEnvironment = installFakeAudioEnvironment({
+      rawStream,
+      processedStream: createFakeStream(
+        "processed-stream",
+        createFakeTrack("processed-track")
+      ),
+    });
+    const signalRequests = [];
+
+    this.currentUser.id = 50;
+    this.room.room_type = "open";
+    this.room.membership.role_name = "participant";
+    this.room.active_participants = [
+      { id: this.currentUser.id, role: "participant" },
+      { id: 2, role: "participant" },
+    ];
+
+    pretender.post("/resenha/rooms/1/signal", (request) => {
+      signalRequests.push(signalPayloadFrom(request));
+      return response({});
+    });
+
+    try {
+      await this.subject.join(this.room);
+      await waitUntil(() => signalRequests.length === 1);
+
+      assert.deepEqual(
+        signalRequests[0],
+        { recipientId: 2, type: "offer", sdp: "fake-offer" },
+        "sends an offer immediately even when the current user id is higher than the peer id"
+      );
+    } finally {
+      audioEnvironment.restore();
+    }
+  });
+
+  test("simultaneous join offers resolve glare by rolling back the lower user id side", async function (assert) {
+    assert.timeout(2000);
+
+    const rawTrack = createFakeTrack("raw-track");
+    const rawStream = createFakeStream("raw-stream", rawTrack);
+    const audioEnvironment = installFakeAudioEnvironment({
+      rawStream,
+      processedStream: createFakeStream(
+        "processed-stream",
+        createFakeTrack("processed-track")
+      ),
+    });
+    const signalRequests = [];
+
+    this.currentUser.id = 2;
+    this.room.room_type = "open";
+    this.room.membership.role_name = "participant";
+    this.room.active_participants = [
+      { id: this.currentUser.id, role: "participant" },
+      { id: 50, role: "participant" },
+    ];
+
+    pretender.post("/resenha/rooms/1/signal", (request) => {
+      signalRequests.push(signalPayloadFrom(request));
+      return response({});
+    });
+
+    try {
+      await this.subject.join(this.room);
+      await waitUntil(() => signalRequests.length === 1);
+
+      this.rooms.emit(1, {
+        type: "signal",
+        sender_id: 50,
+        data: { type: "offer", sdp: "simultaneous-offer" },
+      });
+      await waitUntil(() => signalRequests.length === 2);
+
+      const pc = FakeRTCPeerConnection.instances[0];
+      assert.deepEqual(
+        signalRequests[0],
+        { recipientId: 50, type: "offer", sdp: "fake-offer" },
+        "sends the initial offer before receiving the competing offer"
+      );
+      assert.deepEqual(
+        signalRequests[1],
+        { recipientId: 50, type: "answer", sdp: "fake-answer" },
+        "answers the competing offer after rollback"
+      );
+      assert.strictEqual(
+        pc.remoteDescription.sdp,
+        "simultaneous-offer",
+        "accepts the competing offer after rolling back local offer"
+      );
+      assert.strictEqual(
+        pc.localDescription.type,
+        "answer",
+        "finishes glare resolution with an answer"
+      );
+    } finally {
+      audioEnvironment.restore();
+    }
+  });
+
   test("inbound recovery signals cancel a pending peer restart", async function (assert) {
     assert.timeout(5000);
 
@@ -630,6 +816,122 @@ module("Resenha | Unit | Service | resenha-webrtc", function (hooks) {
       1,
       "keeps the existing peer instead of recreating it after recovery signaling"
     );
+  });
+
+  test("LiveKit backend connects through token endpoint and ignores P2P signals", async function (assert) {
+    this.siteSettings.resenha_media_backend = "livekit";
+
+    let signalRequests = 0;
+    pretender.post("/resenha/rooms/1/signal", () => {
+      signalRequests++;
+      return response({});
+    });
+
+    await this.subject.join(this.room);
+
+    this.rooms.emit(1, {
+      type: "signal",
+      sender_id: 2,
+      data: { type: "offer", sdp: "p2p-offer" },
+    });
+    await wait(10);
+
+    assert.strictEqual(
+      FakeRTCPeerConnection.created,
+      0,
+      "does not create P2P peer connections in LiveKit mode"
+    );
+    assert.strictEqual(signalRequests, 0, "does not answer P2P signals");
+    assert.strictEqual(this.liveKitRooms.length, 1, "creates one LiveKit room");
+    assert.deepEqual(
+      this.liveKitRooms[0].connectCalls,
+      [{ url: "wss://livekit.example.com", token: "livekit-token" }],
+      "connects LiveKit with server-issued credentials"
+    );
+  });
+
+  test("LiveKit backend disconnects transport and returns to idle when token request fails", async function (assert) {
+    this.siteSettings.resenha_media_backend = "livekit";
+    let leaveRequests = 0;
+
+    pretender.post("/resenha/rooms/1/livekit_token", () =>
+      response(422, {}, { errors: ["LiveKit is not configured"] })
+    );
+    pretender.delete("/resenha/rooms/1/leave", () => {
+      leaveRequests++;
+      return response({});
+    });
+
+    await this.subject.join(this.room);
+    await wait(10);
+
+    assert.strictEqual(
+      this.subject.connectionStateFor(1),
+      "idle",
+      "does not leave the room connected after LiveKit setup fails"
+    );
+    assert.strictEqual(
+      leaveRequests,
+      1,
+      "cleans up Discourse presence after LiveKit setup fails"
+    );
+    assert.strictEqual(
+      this.liveKitRooms.length,
+      0,
+      "does not keep a LiveKit room after token failure"
+    );
+  });
+
+  test("LiveKit role promotion reconnects with a fresh token", async function (assert) {
+    this.siteSettings.resenha_media_backend = "livekit";
+    this.room.membership.role_name = "listener";
+    let tokenRequests = 0;
+    const rawTrack = createFakeTrack("raw-track");
+    const rawStream = createFakeStream("raw-stream", rawTrack);
+    const audioEnvironment = installFakeAudioEnvironment({
+      rawStream,
+      processedStream: createFakeStream(
+        "processed-stream",
+        createFakeTrack("processed-track")
+      ),
+    });
+
+    pretender.post("/resenha/rooms/1/livekit_token", () => {
+      tokenRequests++;
+      return response({
+        url: "wss://livekit.example.com",
+        token: `livekit-token-${tokenRequests}`,
+        room_name: "resenha-1",
+        identity: String(this.currentUser.id),
+      });
+    });
+
+    try {
+      await this.subject.join(this.room);
+      this.rooms.emit(1, {
+        type: "role_change",
+        user_id: this.currentUser.id,
+        role: "speaker",
+      });
+      await waitUntil(() => this.liveKitRooms.length === 2);
+
+      assert.strictEqual(
+        tokenRequests,
+        2,
+        "requests a new token after promotion"
+      );
+      assert.true(
+        this.liveKitRooms[0].disconnected,
+        "disconnects the listener-scoped LiveKit room"
+      );
+      assert.deepEqual(
+        this.liveKitRooms[1].connectCalls,
+        [{ url: "wss://livekit.example.com", token: "livekit-token-2" }],
+        "connects a new LiveKit room with fresh credentials"
+      );
+    } finally {
+      audioEnvironment.restore();
+    }
   });
 
   test("enabling noise suppression preserves mute state across multiple peers", async function (assert) {
